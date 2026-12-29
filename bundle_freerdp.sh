@@ -34,6 +34,43 @@ mkdir -p "$MACOS_DIR"
 cp "$BREW_BIN" "$MACOS_DIR/$BINARY"
 chmod +x "$MACOS_DIR/$BINARY"
 
+# 统一修复 patched 二进制的依赖引用：
+#   1) @rpath/libfreerdp*、libwinpr* 及 homebrew 绝对路径的 SDL 库 → @executable_path/../Frameworks/<实际文件名>
+#   2) 清空所有 rpath，只留 @executable_path/../Frameworks/
+# 说明：patched 二进制是直接编译产物，引用是 @rpath 短名或 homebrew 绝对路径，
+#       必须逐一改成 Frameworks 里的实际文件名，否则换机器会 Library not loaded。
+fix_patched_binary_deps() {
+    local target="$1"
+    local FW="@executable_path/../Frameworks"
+
+    # freerdp / winpr：@rpath 短名 → 实际文件名
+    for dep in libfreerdp-client3 libfreerdp3 libwinpr3; do
+        local dylib dylib_name
+        dylib=$(find "$FRAMEWORKS_DIR" -name "${dep}*.dylib" | head -1)
+        [ -n "$dylib" ] || continue
+        dylib_name=$(basename "$dylib")
+        install_name_tool -change "@rpath/${dep}.3.dylib" "$FW/$dylib_name" "$target" 2>/dev/null
+    done
+
+    # SDL：homebrew 绝对路径 → 实际文件名（-F 固定字符串匹配，避免正则误匹配 ttf/主库）
+    for dep in "libSDL3_ttf" "libSDL3."; do
+        local dylib dylib_name old_ref
+        dylib=$(find "$FRAMEWORKS_DIR" -name "${dep}*dylib" -type f | head -1)
+        [ -n "$dylib" ] || continue
+        dylib_name=$(basename "$dylib")
+        old_ref=$(otool -L "$target" | grep -F "$dep" | awk '{print $1}' | head -1)
+        [ -n "$old_ref" ] || continue
+        install_name_tool -change "$old_ref" "$FW/$dylib_name" "$target" 2>/dev/null
+    done
+
+    # rpath：全部删掉，只留 bundle 内相对路径
+    local rpath
+    for rpath in $(otool -l "$target" | grep -A2 LC_RPATH | grep "path " | awk '{print $2}'); do
+        install_name_tool -delete_rpath "$rpath" "$target" 2>/dev/null
+    done
+    install_name_tool -add_rpath "$FW/" "$target" 2>/dev/null
+}
+
 # 2. 用 dylibbundler 收集所有依赖到 Frameworks，修复路径为 @executable_path/../Frameworks/
 echo "🔗 收集依赖 dylib 并修复路径..."
 mkdir -p "$FRAMEWORKS_DIR"
@@ -50,35 +87,7 @@ if [ -f "$PATCHED_BIN" ]; then
     echo "🔧 替换为 patched 二进制并修复库路径..."
     cp "$PATCHED_BIN" "$MACOS_DIR/$BINARY"
     chmod +x "$MACOS_DIR/$BINARY"
-
-    # 获取 bundled 库的实际文件名（dylibbundler 可能用全版本号命名）
-    FW="@executable_path/../Frameworks"
-    for dep in libfreerdp-client3 libfreerdp3 libwinpr3; do
-        # 查找 Frameworks 中匹配的 dylib
-        DYLIB=$(find "$FRAMEWORKS_DIR" -name "${dep}*.dylib" | head -1)
-        if [ -n "$DYLIB" ]; then
-            DYLIB_NAME=$(basename "$DYLIB")
-            # 修复 @rpath/ 引用为 @executable_path/../Frameworks/
-            install_name_tool -change "@rpath/${dep}.3.dylib" "$FW/$DYLIB_NAME" "$MACOS_DIR/$BINARY" 2>/dev/null
-        fi
-    done
-    # 修复 SDL 库路径（用 grep -F 固定字符串匹配，避免正则误匹配）
-    for dep in "libSDL3_ttf" "libSDL3."; do
-        DYLIB=$(find "$FRAMEWORKS_DIR" -name "${dep}*dylib" | head -1)
-        if [ -n "$DYLIB" ]; then
-            DYLIB_NAME=$(basename "$DYLIB")
-            # 修复绝对路径引用（grep -F 避免正则匹配多条记录）
-            OLD_REF=$(otool -L "$MACOS_DIR/$BINARY" | grep -F "${dep}" | awk '{print $1}' | head -1)
-            if [ -n "$OLD_REF" ]; then
-                install_name_tool -change "$OLD_REF" "$FW/$DYLIB_NAME" "$MACOS_DIR/$BINARY" 2>/dev/null
-            fi
-        fi
-    done
-    # 删除所有 rpath 条目，添加 bundle rpath
-    for rpath in $(otool -l "$MACOS_DIR/$BINARY" | grep -A2 LC_RPATH | grep "path " | awk '{print $2}'); do
-        install_name_tool -delete_rpath "$rpath" "$MACOS_DIR/$BINARY" 2>/dev/null
-    done
-    install_name_tool -add_rpath "$FW/" "$MACOS_DIR/$BINARY" 2>/dev/null
+    fix_patched_binary_deps "$MACOS_DIR/$BINARY"
     echo "  ✓ patched 二进制已就位"
 fi
 
@@ -143,6 +152,34 @@ echo "  ✓ FreeRDP.app 包装器创建完成（LSUIElement=true）"
 
 # 4. 验证
 WRAPPER_BINARY="$WRAPPER_MACOS/$BINARY"
+
+# 3b. 最终兜底：确保包装器里跑的就是 patched 二进制
+#     （前面的替换会被后续的依赖处理/签名步骤覆盖，这里固定在最后一步再做一次）
+if [ -f "$PATCHED_BIN" ]; then
+    cp "$PATCHED_BIN" "$WRAPPER_BINARY"
+    chmod +x "$WRAPPER_BINARY"
+    ln -sfn ../../../Frameworks "$WRAPPER_APP/Contents/Frameworks"
+    # 关键：这里必须重做依赖路径修复——上面刚用原始 patched 二进制覆盖了文件，
+    # 它的引用仍是 @rpath 短名 / homebrew 绝对路径（之前漏了这步，导致装到别人机器上加载失败）
+    fix_patched_binary_deps "$WRAPPER_BINARY"
+
+    # 二进制里的 @rpath 用的是短名（如 libfreerdp-client3.3.dylib），
+    # 而 dylibbundler 拷进来的是带完整版本号的文件（libfreerdp-client3.3.30.0.dylib），
+    # 必须补齐短名符号链接，否则运行时会报 Library not loaded。
+    for lib in "$FRAMEWORKS_DIR"/*.dylib; do
+        [ -f "$lib" ] || continue
+        base=$(basename "$lib")
+        short=$(echo "$base" | sed -E 's/\.[0-9]+\.[0-9]+\.dylib$/.dylib/')
+        if [ "$short" != "$base" ] && [ ! -e "$FRAMEWORKS_DIR/$short" ]; then
+            ln -sf "$base" "$FRAMEWORKS_DIR/$short"
+            echo "    + 符号链接: $short -> $base"
+        fi
+    done
+
+    codesign --force --deep --sign - "$WRAPPER_APP" 2>/dev/null
+    echo "  ✓ 已确保使用 patched 二进制: $(basename "$PATCHED_BIN")"
+fi
+
 echo ""
 echo "✅ 打包完成"
 echo "   二进制: $(ls -lh "$WRAPPER_BINARY" | awk '{print $5}')"

@@ -12,15 +12,18 @@ Mac 版 Windows App（前身 Microsoft Remote Desktop）连接 Ubuntu gnome-remo
 
 ## 功能
 
-- 🖥️ **原生 Cocoa GUI**：Swift 编写，支持 macOS 13+
-- 📋 **多服务器管理**：添加 / 编辑 / 删除 / 双击连接
-- 🔍 **搜索过滤**：按名称、地址、用户名实时搜索
+- 🖥️ **原生 Cocoa GUI**：Swift 编写，支持 macOS 14+
+- 📋 **多服务器管理**：添加 / 编辑 / 删除 / 双击连接 / 拖动排序
+- 🔍 **搜索过滤**：按名称、地址、用户名边输入边过滤
+- ⚡ **快速连接**：⌘K 直接连一次不存配置
 - 🧪 **测试连接**：一键检查端口可达性
-- ↕️ **滑动操作**：表格行右滑编辑 / 删除
-- 📤 **导入 / 导出**：JSON 格式配置文件
-- 🔒 **TLS 指纹**：trust-on-first-use，首次连接记录证书指纹
-- 📝 **日志查看**：一键打开连接日志定位问题
+- 📤 **导入 / 导出**：JSON 格式配置文件，导入自动去重、缺密码时提示
+- 🔒 **TLS 指纹固定**：首次连接记录 SHA-256 指纹，此后不一致直接阻止；可一键「清除指纹并重试」
+- 📝 **日志体系**：应用日志 2MB 运行期轮转 + 日志查看器（搜索 / 自动刷新 / 只读尾部）+ 一键导出诊断包
 - 🎨 **Ubuntu 图标**：官方 Circle of Friends 配色
+- 🔔 **系统通知**：掉线/失败横幅，带「重新连接」动作（需在系统设置授权）
+- 🖥️ **无黑窗启动**：内置 FreeRDP 补丁，首帧绘制完成才显示窗口（见下）
+- ✅ **无头自检**：`--selftest` 覆盖 12 项纯逻辑检查
 
 ## 依赖
 
@@ -111,9 +114,10 @@ brew install freerdp dylibbundler cmake pkgconf  # 构建依赖
 
 ## 安全
 
-- **密码不在脚本中**：凭据通过临时 env 文件（0o600）传递，runner.sh 加载后立即删除
+- **密码不落盘**：凭据通过子进程环境变量 `RDP_USER` / `RDP_PASS` 传入，不写入脚本、也不生成临时凭据文件
 - **密码不在进程列表**：FreeRDP 启动后自动用星号遮蔽 argv 中的密码
-- **TLS 指纹**：trust-on-first-use，首次连接记录证书指纹，后续校验防中间人
+- **配置权限**：`servers.json` 与导出的配置文件均为 0600，配置目录 0700（内含明文密码）
+- **TLS 指纹**：首次连接由 FreeRDP 的 `/cert:tofu` 固定 host key（`~/.config/freerdp/server/`），App 在连接成功后把证书 SHA-256 指纹写入配置；此后每次连接都会比对，指纹不一致直接阻止并提示，防中间人
 - **配置文件权限**：runner.sh 0o600，仅 owner 可读写
 
 ## 构建
@@ -130,28 +134,47 @@ brew install freerdp dylibbundler cmake pkgconf  # 构建依赖
 ```
 mac-ubuntu-rdp/
 ├── Sources/
-│   ├── main.swift                 # 应用入口 + AppDelegate
-│   ├── Logger.swift               # 线程安全文件日志
-│   ├── Models.swift               # Server / AppConfig 数据模型
-│   ├── ConfigStore.swift          # JSON 读写 + 旧格式迁移 + 导入导出
-│   ├── ConnectionManager.swift    # FreeRDP 启动 + 测试连接 + TLS 指纹
-│   ├── ServerFormController.swift # 添加/编辑表单窗口（含默认值记忆）
-│   ├── MainWindowController.swift # 主窗口 + 工具栏 + 搜索 + 窗口状态持久化
-│   ├── SidebarViewController.swift # 侧边栏服务器列表 + 右键菜单 + 空状态
-│   └── DetailViewController.swift # 详情面板（居中布局）
+│   ├── main.swift                 # 应用入口 + AppDelegate + 通知 + 崩溃兜底 + --selftest
+│   ├── Logger.swift               # 线程安全日志 + 运行期轮转 + 坏字节容错
+│   ├── Models.swift               # Server / AppConfig 容错解码 + host 校验
+│   ├── ConfigStore.swift          # 串行队列原子写 + .bak 备份 + 导入去重 + 旧格式迁移
+│   ├── ConnectionManager.swift    # FreeRDP 启动 + 会话判定 + TLS 指纹 + 尺寸采样
+│   ├── ServerFormController.swift # 添加/编辑表单（校验 + 默认值记忆）
+│   ├── MainWindowController.swift # 主窗口 + 工具栏 + 搜索 + 失败/证书弹窗
+│   ├── SidebarViewController.swift # 侧边栏列表 + 右键菜单 + 拖动排序
+│   ├── DetailViewController.swift # 详情面板
+│   └── LogViewerController.swift  # 日志查看器 + 诊断包
 ├── Resources/
 │   ├── Info.plist
 │   └── Ubuntu.icns
 ├── docs/
-│   └── TECHNICAL.md              # 技术原理
-├── build.sh                       # 构建脚本
-├── bundle_freerdp.sh              # FreeRDP + 依赖打包脚本
-├── build_freerdp_patched.sh       # 编译带剪贴板修复的 FreeRDP
-├── patches/                       # FreeRDP 源码 patch（剪贴板修复）
-├── dmg.sh                         # DMG 打包脚本
+│   ├── TECHNICAL.md              # 技术原理
+│   ├── DESIGN.md                 # 设计说明
+│   └── VERIFICATION.md           # 验证手册（含问题修复记录）
+├── patches/                       # FreeRDP 3.30.0 源码补丁（顺序敏感）
+│   ├── freerdp-3.30.0-clipboard-mac-fix.patch      # Mac→远端剪贴板
+│   ├── freerdp-3.30.0-sdl-clipboard-poll.patch     # 剪贴板轮询
+│   └── freerdp-3.30.0-sdl-window-first-frame.patch # 首帧后再显示窗口
+├── tools/
+│   ├── md2pdf.py                 # 验证手册转 PDF
+│   └── server/                   # 服务端辅助脚本（剪贴板中文、锁屏）
+├── build.sh                       # 构建 + 安装
+├── bundle_freerdp.sh              # FreeRDP + 依赖打包进 .app
+├── build_freerdp_patched.sh       # 编译带补丁的 FreeRDP
+├── dmg.sh                         # DMG 打包
 ├── LICENSE
 └── README.md
 ```
+
+## 内置 FreeRDP 补丁
+
+DMG 里的 `sdl-freerdp` 由 `build_freerdp_patched.sh` 从 FreeRDP 3.30.0 源码编译，依次打 3 个补丁：
+
+| 补丁 | 解决的问题 |
+|------|-----------|
+| `clipboard-mac-fix` | macOS 上 `SDL_HasClipboardData` 与 `Get` 语义不一致，导致 Mac→Linux 粘贴为空（FreeRDP issue #13118） |
+| `sdl-clipboard-poll` | 剪贴板更新轮询时机，保证远端复制能及时同步到本机 |
+| `sdl-window-first-frame` | 连接时先闪一下近乎全屏的黑窗口；改为暗探针窗口 + 首帧绘制 ≥60% 后才显示主窗口 |
 
 ## 技术原理
 

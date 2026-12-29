@@ -13,6 +13,18 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             updateEmptyState()
         }
     }
+    /// 已连接的服务器 id 集合：用于在列表行上显示状态点
+    var connectedIds: Set<String> = [] {
+        didSet {
+            guard connectedIds != oldValue else { return }
+            // reloadData 会丢掉选中行，这里显式保留，否则"断开/连接"等按选中项操作的动作会拿不到服务器
+            let keep = tableView.selectedRow
+            tableView.reloadData()
+            if keep >= 0, keep < servers.count {
+                tableView.selectRowIndexes(IndexSet(integer: keep), byExtendingSelection: false)
+            }
+        }
+    }
     var selectedServer: Server? {
         let row = tableView.selectedRow
         guard row >= 0, row < servers.count else { return nil }
@@ -23,7 +35,17 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     var onEdit: ((Server) -> Void)?
     var onDelete: ((Server) -> Void)?
     var onConnect: ((Server) -> Void)?
+    var onDisconnect: ((Server) -> Void)?
     var onTest: ((Server) -> Void)?
+    /// 拖动排序后的新顺序（只传 id，顺序由上层落库）
+    var onReorder: (([UUID]) -> Void)?
+    /// 是否允许拖动排序：有搜索过滤或按名称排序时关闭
+    var allowsReorder: Bool = true {
+        didSet {
+            guard allowsReorder != oldValue else { return }
+            tableView.registerForDraggedTypes(allowsReorder ? [.string] : [])
+        }
+    }
 
     override func loadView() {
         view = NSView()
@@ -86,6 +108,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
         updateEmptyState()
         setupContextMenu()
+        tableView.registerForDraggedTypes([.string])
+        tableView.draggingDestinationFeedbackStyle = .gap
     }
 
     private func updateEmptyState() {
@@ -97,6 +121,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private func setupContextMenu() {
         let menu = NSMenu()
         menu.addItem(withTitle: "连接", action: #selector(menuConnect), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "断开连接", action: #selector(menuDisconnect), keyEquivalent: "").target = self
         menu.addItem(withTitle: "测试连接", action: #selector(menuTest), keyEquivalent: "").target = self
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "编辑", action: #selector(menuEdit), keyEquivalent: "").target = self
@@ -112,6 +137,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc private func menuConnect() { actionForRow { onConnect?($0) } }
+    @objc private func menuDisconnect() { actionForRow { onDisconnect?($0) } }
     @objc private func menuTest() { actionForRow { onTest?($0) } }
     @objc private func menuEdit() { actionForRow { onEdit?($0) } }
     @objc private func menuDelete() { actionForRow { onDelete?($0) } }
@@ -136,8 +162,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         let s = servers[row]
 
         let id = NSUserInterfaceItemIdentifier("ServerCell")
-        let cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView
-            ?? NSTableCellView()
+        let cell = tableView.makeView(withIdentifier: id, owner: self) as? ServerCell
+            ?? ServerCell()
         cell.identifier = id
 
         // 新 cell 首次创建时构建子视图（复用时跳过，只更新内容）
@@ -166,14 +192,20 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
                 tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
                 tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                // 右侧留出状态点的位置
+                tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -24),
             ])
         }
 
         // 更新内容
-        cell.imageView?.image = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "服务器")
+        let connected = connectedIds.contains(s.id.uuidString)
+        cell.imageView?.image = NSImage(systemSymbolName: "desktopcomputer",
+                                       accessibilityDescription: "服务器")
         cell.imageView?.symbolConfiguration = .init(pointSize: 16, weight: .regular)
+        cell.imageView?.contentTintColor = connected ? .controlAccentColor : .secondaryLabelColor
         cell.textField?.stringValue = s.name
+        cell.textField?.textColor = .labelColor
+        cell.statusDot.isHidden = !connected
 
         return cell
     }
@@ -182,6 +214,48 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         onSelect?(selectedServer)
+    }
+
+    // MARK: - 拖动排序
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard allowsReorder, row >= 0, row < servers.count else { return nil }
+        let item = NSPasteboardItem()
+        item.setString(servers[row].id.uuidString, forType: .string)
+        return item
+    }
+
+    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
+                   proposedRow row: Int,
+                   proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+        guard allowsReorder else { return [] }
+        // 只做"插入到行之间"，不支持拖到行上覆盖
+        if dropOperation == .on {
+            tableView.setDropRow(row, dropOperation: .above)
+        }
+        return .move
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
+                   row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        guard allowsReorder,
+              let raw = info.draggingPasteboard.string(forType: .string),
+              let id = UUID(uuidString: raw),
+              let from = servers.firstIndex(where: { $0.id == id }) else { return false }
+
+        var to = row
+        if to > from { to -= 1 }
+        guard to != from else { return false }
+
+        var list = servers
+        let moved = list.remove(at: from)
+        list.insert(moved, at: min(to, list.count))
+        servers = list
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
+        onReorder?(list.map { $0.id })
+        return true
     }
 
     // 右键菜单
@@ -209,4 +283,27 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     @objc private func rowDoubleClicked() {
         if let s = selectedServer { onConnect?(s) }
     }
+}
+
+/// 侧边栏行：名称右侧带一个"已连接"状态点
+private final class ServerCell: NSTableCellView {
+    let statusDot = NSView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 4
+        statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusDot.isHidden = true
+        addSubview(statusDot)
+        NSLayoutConstraint.activate([
+            statusDot.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            statusDot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 8),
+            statusDot.heightAnchor.constraint(equalToConstant: 8),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }

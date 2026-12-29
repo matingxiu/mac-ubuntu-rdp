@@ -3,6 +3,9 @@ build/
 *.o
 *.dSYM/
 
+# 第三方源码与压缩包（vendor/ 只放本地，不进版本库）
+vendor/
+
 # macOS
 .DS_Store
 
@@ -14,3 +17,6 @@ xcuserdata/
 # 备份
 *.old
 *.bak
+
+# 含真实 Tailscale 地址，仅本地保留
+tools/samples/mtxlinuxserver-*.rdp

@@ -11,12 +11,14 @@
 # 用法: ./build_freerdp_patched.sh
 # 前置: brew install freerdp cmake pkgconf
 set -e
+# 管道后面的 tail 会吞掉 cmake/make 的退出码，必须开 pipefail 才能在编译失败时中断
+set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="$SCRIPT_DIR/patches"
 CACHE_DIR="$SCRIPT_DIR/build/freerdp-patched"
-SRC_DIR="/tmp/FreeRDP-3.30.0"
-TARBALL="/tmp/freerdp-3.30.0.tar.gz"
+SRC_DIR="$SCRIPT_DIR/vendor/FreeRDP-3.30.0"
+TARBALL="$SCRIPT_DIR/vendor/freerdp-3.30.0.tar.gz"
 FREERDP_VERSION="3.30.0"
 PATCH_FILE="$PATCH_DIR/freerdp-${FREERDP_VERSION}-clipboard-mac-fix.patch"
 
@@ -45,33 +47,45 @@ else
     fi
     echo "   解压..."
     rm -rf "$SRC_DIR"
-    tar xzf "$TARBALL" -C /tmp
+    tar xzf "$TARBALL" -C "$SCRIPT_DIR/vendor"
     echo "   ✓ 源码已解压: $SRC_DIR"
 fi
 
-# 3. 应用 patch
+# 3. 应用 patch（patches/ 目录下全部补丁，按文件名顺序）
 echo ""
-echo "③ 应用剪贴板修复 patch..."
-if [ ! -f "$PATCH_FILE" ]; then
-    echo "❌ Patch 文件不存在: $PATCH_FILE"
+echo "③ 应用补丁..."
+shopt -s nullglob
+PATCHES=("$PATCH_DIR"/*.patch)
+shopt -u nullglob
+if [ ${#PATCHES[@]} -eq 0 ]; then
+    echo "❌ patches/ 下没有补丁文件"
     exit 1
 fi
 
-# 检查是否已经 patch 过（通过检查 sdlHasClipboardData 是否存在）
-if grep -q "sdlHasClipboardData" "$SRC_DIR/client/SDL/SDL3/sdl_clip.cpp" 2>/dev/null; then
-    echo "   ✓ 已应用过 patch"
-else
-    cd "$SRC_DIR"
-    git init 2>/dev/null || true
-    git add -A 2>/dev/null || true
-    git commit -m "original" --allow-empty 2>/dev/null || true
-    patch -p1 < "$PATCH_FILE"
-    echo "   ✓ Patch 已应用"
-fi
+cd "$SRC_DIR"
+for pf in "${PATCHES[@]}"; do
+    name=$(basename "$pf")
+    # 注意：macOS 自带的是 BSD patch，不支持 --reversed/--dry-run 这类长选项，必须用短选项
+    #   -N 前向、-R 反向、-C 仅检查、-s 静默
+    if patch -p1 -N -C -s < "$pf" >/dev/null 2>&1; then
+        patch -p1 -N < "$pf" | tail -2
+        echo "   ✓ 已应用: $name"
+    elif patch -p1 -N -R -C -s < "$pf" >/dev/null 2>&1; then
+        echo "   ✓ 已应用过（跳过）: $name"
+    else
+        echo "❌ 补丁无法应用: $name"
+        exit 1
+    fi
+done
 
 # 4. 编译
 echo ""
 echo "④ 编译 sdl-freerdp (可能需要几分钟)..."
+# 源码目录被整体搬过位置时，CMakeCache 里的绝对路径会失效，必须清掉重建
+if [ -f "$SRC_DIR/build/CMakeCache.txt" ] && ! grep -q "CMAKE_HOME_DIRECTORY:INTERNAL=$SRC_DIR$" "$SRC_DIR/build/CMakeCache.txt"; then
+    echo "   检测到 build 缓存指向旧路径，清理后重建"
+    rm -rf "$SRC_DIR/build"
+fi
 mkdir -p "$SRC_DIR/build"
 
 cmake -S "$SRC_DIR" -B "$SRC_DIR/build" \
@@ -107,7 +121,7 @@ cp "$BUILT_BIN" "$CACHE_DIR/sdl-freerdp"
 
 # 删除指向 /tmp build 目录的 rpath 条目，只保留 /opt/homebrew/lib
 # （dylibbundler 遇到 build 目录的 rpath 会陷入循环依赖）
-for rpath in $(otool -l "$CACHE_DIR/sdl-freerdp" | grep -A2 LC_RPATH | grep "path /tmp" | awk '{print $2}'); do
+for rpath in $(otool -l "$CACHE_DIR/sdl-freerdp" | grep -A2 LC_RPATH | grep -E "path (/tmp|$SCRIPT_DIR/vendor)" | awk '{print $2}'); do
     install_name_tool -delete_rpath "$rpath" "$CACHE_DIR/sdl-freerdp" 2>/dev/null
 done
 codesign --force --sign - "$CACHE_DIR/sdl-freerdp"

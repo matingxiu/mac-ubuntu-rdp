@@ -1,0 +1,232 @@
+--- a/client/SDL/SDL3/sdl_clip.hpp
++++ b/client/SDL/SDL3/sdl_clip.hpp
+@@ -89,6 +89,11 @@
+ 
+ 	[[nodiscard]] bool handleEvent(const SDL_ClipboardEvent& ev);
+ 
++	/* macOS 上 SDL3 从不派发 SDL_EVENT_CLIPBOARD_UPDATE（Cocoa_PumpEvents 里没有
++	 * 调用 Cocoa_CheckClipboardUpdate），导致本机复制文本后客户端收不到任何事件。
++	 * 这里由主线程事件循环定期调用，主动检查剪贴板内容变化并转到 handleEvent。 */
++	[[nodiscard]] bool pollLocalClipboard();
++
+   private:
+ 	[[nodiscard]] UINT SendClientCapabilities();
+ 	void clearServerFormats();
+@@ -124,6 +129,10 @@
+ 	                                                    size_t* size);
+ 	static void SDLCALL ClipCleanCb(void* userdata);
+ 
++	/* macOS 上 SDL3 不会主动派发 SDL_EVENT_CLIPBOARD_UPDATE（复制内容后客户端收不到任何事件），
++	 * 由 pollLocalClipboard() 在主线程轮询剪贴板，内容变化时自己触发一次格式通告。 */
++	[[nodiscard]] bool refreshOwnMimeList();
++
+ 	[[nodiscard]] static bool mime_is_file(const std::string& mime);
+ 	[[nodiscard]] static bool mime_is_text(const std::string& mime);
+ 	[[nodiscard]] static bool mime_is_image(const std::string& mime);
+@@ -139,6 +148,14 @@
+ 	HANDLE _event = nullptr;
+ 	Uint64 _last_timestamp = 0;
+ 
++	/* 剪贴板轮询（见 pollLocalClipboard）：
++	 * _ownClipboard 表示当前本机剪贴板内容是我们自己写进去的（远端 → 本机方向），
++	 * 此时读取文本会回调 ClipDataCb 向远端请求数据，可能阻塞主线程，因此只比较 mime 列表。 */
++	bool _ownClipboard = false;
++	Uint64 _lastPollTicks = 0;
++	std::string _pollMimeList;
++	std::string _pollSignature;
++
+ 	std::vector<CliprdrFormat> _serverFormats;
+ 	CriticalSection _lock;
+ 
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include <winpr/wlog.h>
+ #include <winpr/image.h>
++#include <winpr/string.h>
+ 
+ #include "sdl_clip.hpp"
+ #include "sdl_context.hpp"
+@@ -197,6 +198,12 @@
+ 			    SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this, ev.mime_types,
+ 			                         WINPR_ASSERTING_INT_CAST(size_t, ev.num_mime_types));
+ 			_current_mimetypes.clear();
++			if (rc)
++			{
++				/* 记下我们自己写进本机剪贴板的内容，避免轮询把它当成用户的新复制再通告回远端 */
++				_ownClipboard = true;
++				std::ignore = refreshOwnMimeList();
++			}
+ 			return rc;
+ 		}
+ 		return true;
+@@ -320,8 +327,103 @@
+ 	WINPR_ASSERT(_ctx);
+ 	WINPR_ASSERT(_ctx->ClientFormatList);
+ 	return _ctx->ClientFormatList(_ctx, &formatList) == CHANNEL_RC_OK;
++}
++
++[[nodiscard]] static std::string mimeListToString(char** mimes, size_t num)
++{
++	std::string res;
++	for (size_t i = 0; (mimes != nullptr) && (i < num); i++)
++	{
++		if (!mimes[i])
++			break;
++		res += mimes[i];
++		res += '\n';
++	}
++	return res;
+ }
++
++bool sdlClip::refreshOwnMimeList()
++{
++	size_t num = 0;
++	auto mimes = SDL_GetClipboardMimeTypes(&num);
++	_pollMimeList = mimeListToString(mimes, num);
++	if (mimes)
++		SDL_free(mimes);
++	return true;
++}
++
++bool sdlClip::pollLocalClipboard()
++{
++	if (!_ctx || !_sync)
++		return true;
+ 
++	/* 主线程每 500ms 最多检查一次，避免每个 SDL 事件都去读剪贴板 */
++	const Uint64 now = SDL_GetTicks();
++	if ((_lastPollTicks != 0) && ((now - _lastPollTicks) < 500))
++		return true;
++	_lastPollTicks = now;
++
++	size_t num = 0;
++	auto mimes = SDL_GetClipboardMimeTypes(&num);
++	auto mimeList = mimeListToString(mimes, num);
++
++	/* 剪贴板里是我们自己写入的远端内容：读取文本会回调 ClipDataCb 向远端要数据、
++	 * 可能阻塞主线程，因此只比较 mime 列表，变化说明已被其他应用抢占。 */
++	if (_ownClipboard)
++	{
++		if (mimeList == _pollMimeList)
++		{
++			if (mimes)
++				SDL_free(mimes);
++			return true;
++		}
++		_ownClipboard = false;
++		WLog_Print(_log, WLOG_DEBUG, "local clipboard replaced by other application");
++	}
++	_pollMimeList = mimeList;
++
++	std::string signature = mimeList;
++	{
++		auto text = SDL_GetClipboardText();
++		if (text)
++		{
++			signature += '\x02';
++			signature += text;
++			SDL_free(text);
++		}
++	}
++
++	if (signature == _pollSignature)
++	{
++		if (mimes)
++			SDL_free(mimes);
++		return true;
++	}
++	_pollSignature = signature;
++
++	WLog_Print(_log, WLOG_DEBUG, "local clipboard changed, announcing formats");
++
++	std::vector<const char*> view;
++	view.reserve(num);
++	for (size_t i = 0; (mimes != nullptr) && (i < num); i++)
++	{
++		if (!mimes[i])
++			break;
++		view.push_back(mimes[i]);
++	}
++
++	SDL_ClipboardEvent ev = {};
++	ev.owner = false;
++	ev.timestamp = SDL_GetTicksNS();
++	ev.num_mime_types = WINPR_ASSERTING_INT_CAST(Sint32, view.size());
++	ev.mime_types = view.data();
++
++	const bool rc = handleEvent(ev);
++	if (mimes)
++		SDL_free(mimes);
++	return rc;
++}
++
+ UINT sdlClip::MonitorReady(CliprdrClientContext* context, const CLIPRDR_MONITOR_READY* monitorReady)
+ {
+ 	WINPR_UNUSED(monitorReady);
+@@ -642,6 +744,8 @@
+ 	UINT32 formatId = 0;
+ 
+ 	BOOL res = FALSE;
++	/* 文本需要先把 UTF-8 转成 UTF-16LE 再送服务端（见 CF_UNICODETEXT 分支） */
++	bool convertToUtf16 = false;
+ 
+ 	std::shared_ptr<BYTE> data;
+ 
+@@ -669,7 +773,13 @@
+ 			mime = getCurrentTextMime();
+ 			if (!mime)
+ 				return {};
+-			localFormatId = ClipboardGetFormatId(clipboard->_system, mime);
++
++			/* 本机 winpr 剪贴板里并没有登记 "text/plain" 这类 mime（GetFormatId 返回 0），
++			 * 数据会被存成 CF_RAW，读回时找不到 CF_RAW -> CF_UNICODETEXT 的转换器，
++			 * 结果给服务端回一个空响应，Mac -> 远端粘贴就是空内容。
++			 * 这里直接按服务端请求的 CLIPRDR 格式存放，并按需把 UTF-8 转成 UTF-16LE。 */
++			localFormatId = formatId;
++			convertToUtf16 = (formatId == CF_UNICODETEXT);
+ 			break;
+ 
+ 		case CF_DIB:
+@@ -730,8 +840,21 @@
+ 				return data;
+ 		}
+ 
+-		res = ClipboardSetData(clipboard->_system, localFormatId, sdldata.get(),
+-		                       static_cast<uint32_t>(size));
++		std::shared_ptr<void> converted;
++		const void* payload = sdldata.get();
++		uint32_t payloadSize = WINPR_ASSERTING_INT_CAST(uint32_t, size);
++		if (convertToUtf16)
++		{
++			size_t wlen = 0;
++			auto wstr = ConvertUtf8NToWCharAlloc(static_cast<const char*>(sdldata.get()), size, &wlen);
++			if (!wstr)
++				return data;
++			converted = std::shared_ptr<void>(wstr, free);
++			payload = converted.get();
++			payloadSize = WINPR_ASSERTING_INT_CAST(uint32_t, wlen * sizeof(WCHAR));
++		}
++
++		res = ClipboardSetData(clipboard->_system, localFormatId, payload, payloadSize);
+ 	}
+ 
+ 	if (!res)
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -167,9 +167,14 @@
+ 	{
+ 		while (!sdl->shallAbort())
+ 		{
++			/* macOS 上 SDL3 不会派发 SDL_EVENT_CLIPBOARD_UPDATE，只能在主线程主动轮询本机剪贴板 */
++			std::ignore = sdl->getClipboardChannelContext().pollLocalClipboard();
++
+ 			SDL_Event windowEvent = {};
+ 			while (!sdl->shallAbort() && SDL_WaitEventTimeout(nullptr, 1000))
+ 			{
++				std::ignore = sdl->getClipboardChannelContext().pollLocalClipboard();
++
+ 				/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
+ 				 * dialogs. do not process the dialog return value events here.
+ 				 */

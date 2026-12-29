@@ -8,6 +8,7 @@ final class DetailViewController: NSViewController {
     private let addressLabel = NSTextField(labelWithString: "")
     private let infoStack = NSStackView()
     private let connectButton = NSButton()
+    private let disconnectButton = NSButton()
     private let testButton = NSButton()
     private let editButton = NSButton(title: "编辑", target: nil, action: nil)
     private let placeholderLabel = NSTextField(labelWithString: "")
@@ -15,7 +16,12 @@ final class DetailViewController: NSViewController {
     var server: Server? {
         didSet { update() }
     }
+    /// 当前选中的服务器是否已连接（决定"断开"按钮可用性）
+    var isConnected: Bool = false {
+        didSet { update() }
+    }
     var onConnect: ((Server) -> Void)?
+    var onDisconnect: ((Server) -> Void)?
     var onTest: ((Server) -> Void)?
     var onEdit: ((Server) -> Void)?
 
@@ -79,6 +85,16 @@ final class DetailViewController: NSViewController {
         testButton.target = self
         testButton.action = #selector(testClicked)
 
+        disconnectButton.title = "断开"
+        disconnectButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)
+        disconnectButton.imagePosition = .imageLeading
+        disconnectButton.bezelStyle = .rounded
+        disconnectButton.controlSize = .regular
+        disconnectButton.target = self
+        disconnectButton.action = #selector(disconnectClicked)
+        disconnectButton.isEnabled = false
+        disconnectButton.toolTip = "断开当前远程会话（⌘D）"
+
         editButton.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
         editButton.imagePosition = .imageLeading
         editButton.bezelStyle = .rounded
@@ -86,7 +102,7 @@ final class DetailViewController: NSViewController {
         editButton.target = self
         editButton.action = #selector(editClicked)
 
-        let btnRow = NSStackView(views: [connectButton, testButton, editButton])
+        let btnRow = NSStackView(views: [connectButton, disconnectButton, testButton, editButton])
         btnRow.orientation = .horizontal
         btnRow.spacing = 8
         container.addArrangedSubview(btnRow)
@@ -124,11 +140,13 @@ final class DetailViewController: NSViewController {
 
         guard let s = s else {
             connectButton.isEnabled = false
+            disconnectButton.isEnabled = false
             testButton.isEnabled = false
             editButton.isEnabled = false
             return
         }
         connectButton.isEnabled = true
+        disconnectButton.isEnabled = isConnected
         testButton.isEnabled = true
         editButton.isEnabled = true
 
@@ -136,6 +154,8 @@ final class DetailViewController: NSViewController {
         addInfoRow(label: "端口", value: String(s.port))
         addInfoRow(label: "分辨率", value: s.autoFitScreen ? "自动适配屏幕" : s.resolution)
         addInfoRow(label: "窗口模式", value: s.windowModeDescription)
+        addInfoRow(label: "画质", value: s.qualityDescription)
+        addInfoRow(label: "远程声音", value: s.audioEnabled ? "开启" : "关闭")
         addInfoRow(label: "智能缩放", value: s.smartSizing ? "开启" : "关闭")
         addInfoRow(label: "⌃⌘ 交换", value: s.swapCtrlCmd ? "开启" : "关闭")
     }
@@ -166,6 +186,7 @@ final class DetailViewController: NSViewController {
     }
 
     @objc private func connectClicked() { if let s = server { onConnect?(s) } }
+    @objc private func disconnectClicked() { if let s = server { onDisconnect?(s) } }
     @objc private func testClicked() { if let s = server { onTest?(s) } }
     @objc private func editClicked() { if let s = server { onEdit?(s) } }
 }

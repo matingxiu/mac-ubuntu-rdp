@@ -1,0 +1,129 @@
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -38,6 +38,18 @@
+ 	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, rect.h);
+ 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+ 
++	/* macOS HiDPI：窗口先按像素尺寸创建（Retina 上是两倍大），随后才由 resizeToScale()
++	 * 修正，表现为闪一下近乎全屏的黑窗。这里先隐藏创建，尺寸修正后再显示。
++	 * 全屏模式下不做该处理，否则会打断 SDL 的 FULLSCREEN 创建属性。 */
++	const bool hideUntilResized = (flags & SDL_WINDOW_FULLSCREEN) == 0;
++	if (hideUntilResized)
++	{
++		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
++		/* 仅修正尺寸还不够：握手到首帧之间窗口里没有任何内容，提前显示就是一整块黑窗。
++		 * 这里一直隐藏，等 updateSurface() 画完第一帧再显示（见 updateSurface）。 */
++		_deferredShow = true;
++	}
++
+ 	if (flags & SDL_WINDOW_HIGH_PIXEL_DENSITY)
+ 		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+ 
+@@ -56,6 +68,13 @@
+ 
+ 	std::ignore = resizeToScale();
+ 
++	/* 非全屏窗口不在这里显示：等第一帧画完由 updateSurface() 显示（见 hideUntilResized）。 */
++
++	/* 显示之后再进一次全屏：macOS/SDL3 下若在创建阶段带 FULLSCREEN 属性、
++	 * 又会经过隐藏-显示流程，全屏状态会丢失，这里显式补一次。 */
++	if ((flags & SDL_WINDOW_FULLSCREEN) != 0)
++		std::ignore = SDL_SetWindowFullscreen(_window, true);
++
+ 	_monitor = query(_window, id, true);
+ }
+ 
+@@ -64,12 +83,13 @@
+       _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
+       _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
+       _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
+-      _monitor(other._monitor)
++      _monitor(other._monitor), _deferredShow(other._deferredShow)
+ {
+ 	other._window = nullptr;
+ 	other._renderer = nullptr;
+ 	other._renderTarget = nullptr;
+ 	other._gdiTexture = nullptr;
++	other._deferredShow = false;
+ }
+ 
+ SdlWindow::~SdlWindow()
+@@ -537,6 +557,27 @@
+ 	return true;
+ }
+ 
++void SdlWindow::notePaintedArea(long long area)
++{
++	if (!_deferredShow || area <= 0)
++		return;
++
++	_deferredPainted += area;
++	_deferredBatches++;
++
++	int pw = 0, ph = 0;
++	SDL_GetWindowSizeInPixels(_window, &pw, &ph);
++	const long long total = static_cast<long long>(pw) * static_cast<long long>(ph);
++	const bool covered = total > 0 && _deferredPainted * 100 >= total * 60;
++
++	if (!covered && _deferredBatches < 3)
++		return;
++
++	_deferredShow = false;
++	SDL_ShowWindow(_window);
++	SDL_RaiseWindow(_window);
++}
++
+ void SdlWindow::updateSurface()
+ {
+ 	if (!_renderer)
+@@ -597,7 +638,9 @@
+ 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+ 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, false);
+ 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN, true);
+-	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, false);
++	/* 探针窗口只用来读显示器几何，绝不能显示：它会被切成全屏（borderless），
++	 * 显示出来就是连接开始时那一下"铺满屏幕的黑窗"。 */
++	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+ 
+ 	auto window = SDL_CreateWindowWithProperties(props);
+ 	SDL_DestroyProperties(props);
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -82,6 +82,8 @@
+ 	[[nodiscard]] bool fill(Uint8 r = 0x00, Uint8 g = 0x00, Uint8 b = 0x00, Uint8 a = 0xff);
+ 	[[nodiscard]] bool blit(SDL_Surface* surface, const SDL_Rect& src, SDL_Rect& dst);
+ 	void updateSurface();
++	/* 首帧内容覆盖足够面积后再显示窗口（避免只画了一小块就把整块黑窗亮出来） */
++	void notePaintedArea(long long area);
+ 
+   protected:
+ 	SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect, Uint32 flags);
+@@ -120,4 +122,8 @@
+ 	Sint32 _offset_x = 0;
+ 	Sint32 _offset_y = 0;
+ 	rdpMonitor _monitor{};
++	/* 首帧画完前保持窗口隐藏：握手期间窗口里没有内容，提前显示就是一整块黑窗 */
++	bool _deferredShow = false;
++	long long _deferredPainted = 0;
++	int _deferredBatches = 0;
+ };
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1508,10 +1508,17 @@
+ 
+ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ {
++	long long painted = 0;
++	for (const auto& r : rects)
++		painted += static_cast<long long>(r.w) * static_cast<long long>(r.h);
++
+ 	for (auto& window : _windows)
+ 	{
+ 		if (!drawToWindow(window.second, rects))
+ 			return FALSE;
++		/* 首帧可能只有一小块区域，等画够面积（或连续几批）再显示窗口 */
++		if (painted > 0)
++			window.second.notePaintedArea(painted);
+ 	}
+ 
+ 	return TRUE;

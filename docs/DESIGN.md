@@ -255,6 +255,16 @@ SidebarVC.onTest → testConnection() → ConnectionManager.testConnection
 DetailVC.onConnect / onTest / onEdit → 同上
 ```
 
+**连接失败与证书变化的弹窗动作**（2026-12-28 21:39 构建）：
+
+| 场景 | 判定 | 弹窗按钮 | 点击后 |
+|---|---|---|---|
+| 认证类失败 | 原因文本含「用户名或密码错误」「认证失败」「拒绝凭据」「LOGON_FAILURE」 | 「编辑服务器」/「好」 | 打开该服务器编辑表单，改密码后重连 |
+| 其他失败（网络/超时等） | 上述之外 | 「重试」/「好」 | 立即对同一服务器重新发起连接 |
+| 证书指纹不一致 | `ConnectionError.certificateChanged(trusted, current)` | 「清除指纹并重试」/「取消」 | 清 `trustedFingerprint` → `ConfigStore.update` → `ConnectionManager.clearPinnedHostKey` 删 `~/.config/freerdp/server/<host>_<port>.pem` → 重新连接，成功后自动回写真实指纹 |
+
+主窗口可见时用 sheet 呈现，不可见时退化为 `runModal`，避免弹窗挂在被收起的窗口上。
+
 ### 4.3 侧边栏 — SidebarViewController
 
 **职责**：服务器列表展示、右键菜单、行滑动操作、空状态提示
@@ -350,6 +360,7 @@ DetailVC.onConnect / onTest / onEdit → 同上
 ```
 ~/.config/ubuntu-rdp/
 ├── servers.json          # 当前配置（JSON）
+├── servers.json.bak      # 上一次写入前的自动备份（0600）
 └── config                # 旧版配置（KEY=VALUE，已废弃）
 ```
 
@@ -358,11 +369,11 @@ DetailVC.onConnect / onTest / onEdit → 同上
 | 方法 | 说明 |
 |------|------|
 | `load()` → `AppConfig` | 加载配置，自动检测并迁移旧格式 |
-| `write(_ config:)` | 原子写入 JSON（prettyPrinted + withoutEscapingSlashes） |
+| `write(_ config:)` | 原子写入 JSON（prettyPrinted + withoutEscapingSlashes）；覆盖前把上一份复制为 `servers.json.bak` |
 | `update(server:)` → `AppConfig` | 原子更新单个服务器（存在则更新，不存在则追加） |
 | `delete(id:)` → `AppConfig` | 删除服务器，同时清理 lastSelectedId |
 | `export(to url:)` | 导出配置到指定文件 |
-| `importConfig(from url:)` → `AppConfig` | 从指定文件导入并覆盖当前配置 |
+| `importConfig(from url:)` → `AppConfig` | 从指定文件导入并覆盖当前配置；按 id 去重、校正 lastSelectedId |
 
 **旧格式迁移**：
 
@@ -428,6 +439,14 @@ exec sdl-freerdp \
 - 指纹存储在 `servers.json` 的 `trusted_fingerprint` 字段
 
 **为什么用 `bash -l`**：直接用 `Process` 启动 FreeRDP 时，winpr 的 `getaddrinfo` 会因找不到 openssl 等动态库而失败。通过 `bash -l`（登录 shell）启动，加载 `~/.zprofile` / `~/.bash_profile` 中的 PATH 和 DYLD 环境变量。
+
+**窗口显示时机（22:11 构建起）**：
+
+- 远程窗口由 FreeRDP 的 SDL3 客户端创建，客户端无法指定"延迟显示"，因此在 FreeRDP 侧用补丁实现（`patches/freerdp-3.30.0-sdl-window-first-frame.patch`）：
+  - 取显示器几何用的探针窗口改为隐藏创建（原先会以 borderless 全屏显示，即"近乎全屏的黑框"）；
+  - 主窗口隐藏创建，等 `endPaint` 收到真实更新并累计绘制 ≥60% 面积（或连续 3 批）后再 `SDL_ShowWindow`，首次出现即是桌面内容；
+  - `resizeToScale` 仍在显示前按像素密度把 `/size` 的像素值折算成点，避免 Retina 上先出现两倍大的窗口。
+- 客户端侧只负责：窗口出现（`CGWindowList` 能查到）后才收起主窗口、激活前台、记忆尺寸（[ConnectionManager.swift](file:///Users/mtx/Documents/Ubuntu-RDP/Sources/ConnectionManager.swift#L259-L298)）。所以连接过程里用户始终能看到主窗口和状态栏，不会对着黑屏等待。
 
 ### 4.8 日志系统 — Logger
 
@@ -660,7 +679,7 @@ swiftc Sources/*.swift -framework Cocoa -O -o build/Ubuntu-RDP
 
 ### 10.1 短期优化
 
-- [ ] 密码存储加密（Keychain 集成）
+- [ ] 密码存储加密（本地加密落盘；系统钥匙串经实测在 ad-hoc 签名下无法免授权，已放弃）
 - [ ] 服务器分组管理
 - [ ] 连接历史记录
 - [ ] 自定义 FreeRDP 参数

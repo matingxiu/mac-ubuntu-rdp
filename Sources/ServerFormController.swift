@@ -1,10 +1,12 @@
 import Cocoa
 
 /// 添加/编辑服务器的表单窗口控制器
-final class ServerFormController: NSWindowController, NSTextFieldDelegate {
+final class ServerFormController: NSWindowController, NSTextFieldDelegate, NSWindowDelegate {
 
     private let stack = NSStackView()
     private var fields: [String: NSControl] = [:]
+    /// 防止 save/cancel 与 windowWillClose 重复回调
+    private var didComplete = false
 
     var onComplete: ((Server?) -> Void)?
 
@@ -15,15 +17,64 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         self.server = server
         self.isEdit = server != nil
 
-        let rect = NSRect(x: 0, y: 0, width: 460, height: 460)
+        let rect = NSRect(x: 0, y: 0, width: 460, height: 540)
         let win = NSWindow(contentRect: rect,
                            styleMask: [.titled, .closable],
                            backing: .buffered, defer: false)
         win.title = isEdit ? "编辑服务器" : "添加服务器"
         win.center()
         super.init(window: win)
+        win.delegate = self
         buildUI()
         populate()
+        updateSmartSizingState()
+        updateAutoFitState()
+    }
+
+    // MARK: - 结束 modal
+    //
+    // 表单是用 NSApp.runModal(for:) 打开的，必须保证任何关闭路径都 stopModal，
+    // 否则用户点左上角红叉或按 ⌘W 关掉窗口后，modal 会话不会结束，整个应用会卡死。
+
+    private func finish(with server: Server?) {
+        guard !didComplete else { return }
+        didComplete = true
+        NSApp.stopModal()
+        window?.close()
+        onComplete?(server)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !didComplete else { return }
+        didComplete = true
+        NSApp.stopModal()
+        onComplete?(nil)
+    }
+
+    /// 智能缩放只在 fixed 模式生效（smart 模式由 +dynamic-resolution 接管）
+    @objc private func modeChanged() {
+        updateSmartSizingState()
+    }
+
+    private func updateSmartSizingState() {
+        guard let popup = fields["windowMode"] as? NSPopUpButton,
+              let smart = fields["smartSizing"] as? NSButton else { return }
+        let isFixed = popup.indexOfSelectedItem == 1
+        smart.isEnabled = isFixed
+        smart.toolTip = isFixed
+            ? "按窗口大小缩放远程画面（不改变远程分辨率）"
+            : "smart 模式已由动态分辨率处理，此项不生效"
+    }
+
+    /// 勾了「自动适配屏幕」时宽高不参与连接，直接禁用输入框，避免用户以为改了有效
+    @objc private func autoFitChanged() {
+        updateAutoFitState()
+    }
+
+    private func updateAutoFitState() {
+        let auto = (fields["autoFitScreen"] as? NSButton)?.state == .on
+        (fields["width"] as? NSControl)?.isEnabled = !auto
+        (fields["height"] as? NSControl)?.isEnabled = !auto
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -60,21 +111,36 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         for opt in ["smart (可调整大小)", "fixed (固定大小)"] {
             modePopup.addItem(withTitle: opt)
         }
+        modePopup.target = self
+        modePopup.action = #selector(modeChanged)
         let modeRow = NSStackView(views: [modeLabel, modePopup])
         modeRow.orientation = .horizontal
         modeRow.spacing = 8
         fields["windowMode"] = modePopup
         stack.addArrangedSubview(modeRow)
 
+        // 画质
+        let qualityLabel = NSTextField(labelWithString: "画质")
+        qualityLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        let qualityPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for opt in ["清晰（位图无损，默认）", "流畅（H.264，省带宽）"] {
+            qualityPopup.addItem(withTitle: opt)
+        }
+        let qualityRow = NSStackView(views: [qualityLabel, qualityPopup])
+        qualityRow.orientation = .horizontal
+        qualityRow.spacing = 8
+        fields["quality"] = qualityPopup
+        stack.addArrangedSubview(qualityRow)
+
         // 复选框：自动适配屏幕 + smart sizing
         let autoFitBtn = NSButton(checkboxWithTitle: "自动适配 Mac 屏幕（推荐：防止窗口越界切到其他桌面）",
-                                  target: nil, action: nil)
+                                  target: self, action: #selector(autoFitChanged))
         autoFitBtn.state = .on
         autoFitBtn.font = .systemFont(ofSize: 12)
         fields["autoFitScreen"] = autoFitBtn
         stack.addArrangedSubview(autoFitBtn)
 
-        let smartBtn = NSButton(checkboxWithTitle: "智能缩放（实验性：与动态分辨率互斥，暂未生效）",
+        let smartBtn = NSButton(checkboxWithTitle: "智能缩放（fixed 模式下按窗口大小缩放画面；smart 模式由动态分辨率处理）",
                                 target: nil, action: nil)
         smartBtn.state = .on
         smartBtn.font = .systemFont(ofSize: 12)
@@ -87,6 +153,13 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         swapBtn.font = .systemFont(ofSize: 12)
         fields["swapCtrlCmd"] = swapBtn
         stack.addArrangedSubview(swapBtn)
+
+        let audioBtn = NSButton(checkboxWithTitle: "启用远程声音（音频输出重定向）",
+                                target: nil, action: nil)
+        audioBtn.state = .on
+        audioBtn.font = .systemFont(ofSize: 12)
+        fields["audioEnabled"] = audioBtn
+        stack.addArrangedSubview(audioBtn)
 
         // 提示文本
         let hint = NSTextField(labelWithString: "提示：禁用「自动适配」时才会使用上面的分辨率宽/高")
@@ -146,10 +219,19 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
             (fields["port"] as? NSTextField)?.stringValue = String(d.object(forKey: "formPort") as? Int ?? 3389)
             (fields["width"] as? NSTextField)?.stringValue = String(d.object(forKey: "formWidth") as? Int ?? 1920)
             (fields["height"] as? NSTextField)?.stringValue = String(d.object(forKey: "formHeight") as? Int ?? 1080)
-            (fields["windowMode"] as? NSPopUpButton)?.selectItem(at: d.object(forKey: "formModeIdx") as? Int ?? 0)
+            // 旧版本有 3 种窗口模式，存下来的 formModeIdx 可能是 2；超出当前下拉项数会让"没有任何选中项"，
+            // 之后取 indexOfSelectedItem 得到 -1，访问数组直接崩溃。这里必须夹到合法范围。
+            if let popup = fields["windowMode"] as? NSPopUpButton {
+                let idx = d.object(forKey: "formModeIdx") as? Int ?? 0
+                popup.selectItem(at: min(max(idx, 0), max(popup.numberOfItems - 1, 0)))
+            }
+            if let popup = fields["quality"] as? NSPopUpButton, popup.numberOfItems > 0 {
+                popup.selectItem(at: 0)
+            }
             (fields["autoFitScreen"] as? NSButton)?.state = .on
             (fields["smartSizing"] as? NSButton)?.state = .on
             (fields["swapCtrlCmd"] as? NSButton)?.state = .on
+            (fields["audioEnabled"] as? NSButton)?.state = .on
             return
         }
         (fields["name"] as? NSTextField)?.stringValue = s.name
@@ -161,17 +243,18 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         (fields["height"] as? NSTextField)?.stringValue = String(s.height)
         let modes = ["smart", "fixed"]
         (fields["windowMode"] as? NSPopUpButton)?.selectItem(at: modes.firstIndex(of: s.windowMode) ?? 0)
+        let qualities = ["bitmap", "h264"]
+        (fields["quality"] as? NSPopUpButton)?.selectItem(at: qualities.firstIndex(of: s.quality) ?? 0)
         (fields["autoFitScreen"] as? NSButton)?.state = s.autoFitScreen ? .on : .off
         (fields["smartSizing"] as? NSButton)?.state = s.smartSizing ? .on : .off
         (fields["swapCtrlCmd"] as? NSButton)?.state = s.swapCtrlCmd ? .on : .off
+        (fields["audioEnabled"] as? NSButton)?.state = s.audioEnabled ? .on : .off
     }
 
     // MARK: - 动作
 
     @objc private func cancel() {
-        window?.close()
-        NSApp.stopModal()
-        onComplete?(nil)
+        finish(with: nil)
     }
 
     @objc private func save() {
@@ -183,11 +266,14 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         let width = Int((fields["width"] as? NSTextField)?.stringValue ?? "") ?? 1920
         let height = Int((fields["height"] as? NSTextField)?.stringValue ?? "") ?? 1080
         let modes = ["smart", "fixed"]
-        let modeIdx = (fields["windowMode"] as? NSPopUpButton)?.indexOfSelectedItem ?? 0
+        let modeIdx = selectedIndex(of: "windowMode", count: modes.count)
         let mode = modes[modeIdx]
         let autoFit = (fields["autoFitScreen"] as? NSButton)?.state == .on
         let smart = (fields["smartSizing"] as? NSButton)?.state == .on
         let swapCtrlCmd = (fields["swapCtrlCmd"] as? NSButton)?.state == .on
+        let qualities = ["bitmap", "h264"]
+        let quality = qualities[selectedIndex(of: "quality", count: qualities.count)]
+        let audioEnabled = (fields["audioEnabled"] as? NSButton)?.state == .on
 
         // 简单校验
         guard !name.isEmpty else {
@@ -196,8 +282,17 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         guard !host.isEmpty else {
             showAlert("主机地址不能为空"); return
         }
+        guard Server.isValidHost(host) else {
+            showAlert("主机地址只能包含字母、数字、点和连字符（例如 192.168.1.100 或 server.local）"); return
+        }
         guard !user.isEmpty else {
             showAlert("用户名不能为空"); return
+        }
+        guard (1...65535).contains(port) else {
+            showAlert("端口必须在 1 ~ 65535 之间"); return
+        }
+        if !autoFit, !((320...8192).contains(width) && (240...8192).contains(height)) {
+            showAlert("分辨率宽高需在 320 ~ 8192 之间"); return
         }
 
         // 记住默认值（下次新建时复用）
@@ -220,19 +315,30 @@ final class ServerFormController: NSWindowController, NSTextFieldDelegate {
         result.autoFitScreen = autoFit
         result.smartSizing = smart
         result.swapCtrlCmd = swapCtrlCmd
+        result.quality = quality
+        result.audioEnabled = audioEnabled
 
-        window?.close()
-        NSApp.stopModal()
-        onComplete?(result)
+        finish(with: result)
     }
 
-    private func showAlert(_ msg: String) {
-        let a = NSAlert()
+    /// 取下拉框选中项索引，越界/未选中一律回落到 0（避免 -1 导致数组越界崩溃）
+    private func selectedIndex(of key: String, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        let raw = (fields[key] as? NSPopUpButton)?.indexOfSelectedItem ?? 0
+        guard raw >= 0, raw < count else { return 0 }
+        return raw
+    }
+
+    private func showAlert(_ msg: String) {        let a = NSAlert()
         a.messageText = "输入无效"
         a.informativeText = msg
         a.alertStyle = .warning
         a.addButton(withTitle: "好")
-        a.beginSheetModal(for: window!, completionHandler: nil)
+        if let win = window {
+            a.beginSheetModal(for: win, completionHandler: nil)
+        } else {
+            a.runModal()
+        }
     }
 }
 

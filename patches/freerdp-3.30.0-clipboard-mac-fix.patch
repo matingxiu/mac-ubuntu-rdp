@@ -1,5 +1,5 @@
---- /tmp/sdl_clip_orig.cpp	2026-08-03 15:33:57
-+++ /tmp/FreeRDP-3.30.0/client/SDL/SDL3/sdl_clip.cpp	2026-08-03 14:59:43
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
 @@ -595,13 +595,30 @@
  	return CHANNEL_RC_OK;
  }
