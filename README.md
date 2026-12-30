@@ -180,6 +180,21 @@ DMG 里的 `sdl-freerdp` 由 `build_freerdp_patched.sh` 从 FreeRDP 3.30.0 源�
 
 为什么 Mac 版 Windows App 黑屏？详见 [docs/TECHNICAL.md](docs/TECHNICAL.md)。
 
+## 更多文档
+
+| 文档 | 内容 |
+|------|------|
+| [docs/TECHNICAL.md](docs/TECHNICAL.md) | 技术原理：为什么 Mac 版 Windows App 黑屏 |
+| [docs/DESIGN.md](docs/DESIGN.md) | 架构、模块、数据流、构建分发 |
+| [docs/SERVER.md](docs/SERVER.md) | 服务端环境、RDP 端口架构、已知问题（重连落 GDM） |
+| [docs/VERIFICATION.md](docs/VERIFICATION.md) | 验证手册 + 逐轮修复记录（根因与实测证据） |
+| [AGENTS.md](AGENTS.md) | 协作约定与硬性约束（接手前必读） |
+
+## 已知问题
+
+- **重连落在 GDM 登录界面 / 提示「会话已在运行」**：服务端 `gnome-remote-desktop` 远程登录的既有行为，与客户端无关。机制与候选方案见 [docs/SERVER.md](docs/SERVER.md)。
+- 系统通知需在 系统设置 → 通知 中允许，否则掉线只在状态栏提示。
+
 ## License
 
 MIT

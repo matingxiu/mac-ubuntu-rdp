@@ -141,12 +141,15 @@ Mac 版 Windows App（前身 Microsoft Remote Desktop）连接 Ubuntu `gnome-rem
 
 ### 3.3 窗口模式
 
+> 只有两种模式。早期的 `fullscreen` / `both` 已移除（SDL3 macOS 下 `/f` 真全屏会黑屏且无法关闭），
+> 旧配置读到这两个值会自动按 `smart` 处理（[Models.swift](../Sources/Models.swift#L82-L84)）。
+
 | 模式 | 值 | FreeRDP 参数 | 说明 |
 |------|-----|-------------|------|
-| smart | `smart` | `+dynamic-resolution` | 可调整大小窗口（默认） |
-| fullscreen | `fullscreen` | `/f +dynamic-resolution` | 启动即全屏 |
-| both | `both` | `/f +dynamic-resolution` | 全屏 + 可调整大小 |
+| smart | `smart` | `+dynamic-resolution` | 可调整大小窗口（默认，支持最大化） |
 | fixed | `fixed` | （无） | 固定大小窗口 |
+
+想要真全屏：连接后手动点 sdl-freerdp 窗口的绿色全屏按钮（效果稳定）。
 
 ---
 
@@ -391,12 +394,14 @@ DetailVC.onConnect / onTest / onEdit → 同上
 
 **FreeRDP 检测路径**（按优先级）：
 
-| 优先级 | 路径 | 适用架构 |
-|--------|------|---------|
-| 1 | `/opt/homebrew/bin/sdl-freerdp` | Apple Silicon |
-| 2 | `/usr/local/bin/sdl-freerdp` | Intel |
-| 3 | `/opt/homebrew/bin/xfreerdp` | Apple Silicon (备选) |
-| 4 | `/usr/local/bin/xfreerdp` | Intel (备选) |
+| 优先级 | 路径 | 说明 |
+|--------|------|------|
+| 1 | `<App>/Contents/Resources/FreeRDP.app/Contents/MacOS/sdl-freerdp` | **DMG 内置版（正常情况都走这里）** |
+| 2 | `/opt/homebrew/bin/sdl-freerdp` | Apple Silicon 本机 brew |
+| 3 | `/usr/local/bin/sdl-freerdp` | Intel 本机 brew |
+| 4 | `/opt/homebrew/bin/xfreerdp` / `/usr/local/bin/xfreerdp` | 备选 |
+
+内置版时需设置 `OPENSSL_MODULES` 指向 `Frameworks/ossl-modules`（[ConnectionManager.swift](../Sources/ConnectionManager.swift#L97-L132)）。
 
 **连接流程**：
 
@@ -417,18 +422,32 @@ connect(to: server)
 ```bash
 exec sdl-freerdp \
     /v:HOST:PORT \              # 连接地址
-    /u:"USER" \                 # 用户名
-    /p:"PASSWORD" \             # 密码
+    /u:"${RDP_USER}" \          # 用户名（来自子进程环境变量）
+    /p:"${RDP_PASS}" \          # 密码（来自子进程环境变量，不落盘）
     /sec:nla \                  # NLA 认证
     -gfx -rfx -nsc -jpeg \     # 禁用高级编码（关键！）
     /bpp:24 \                   # 24 位色深
-    /size:WxH \                 # 分辨率
+    /size:WxH \                 # 分辨率（单位是像素；Retina 上 SDL 再除以 2 得到点）
     +dynamic-resolution \       # 动态分辨率（smart 模式）
     /cert:tofu[:fingerprint:FP] \ # TLS 信任首次使用
+    /kbd:remap:... \            # ⌃⌘ 交换（RDP 协议层重映射，不动 macOS 系统）
+    /sound 或 /audio-mode:none \ # 远程声音开/关
     /t:"NAME" \                 # 窗口标题
     +clipboard \                # 剪贴板共享
     -wallpaper -themes          # 禁用壁纸/主题（减少带宽）
 ```
+
+凭据通过 `Process.environment` 的 `RDP_USER` / `RDP_PASS` 传入（[ConnectionManager.swift](../Sources/ConnectionManager.swift#L204-L208)），脚本里只引用变量，既不落盘也不受密码中引号影响；FreeRDP 启动后会自行用星号遮蔽 argv 中的密码。
+
+**退出码语义**：
+
+| 退出码 | 含义 |
+|---|---|
+| `131` | 正常结束 / 服务端断开 / 用户关窗（三者无法区分） |
+| `141` | 网络不可达（地址解析失败、端口不通） |
+| `134` | 认证失败或异常 |
+
+**日志缓冲的坑**：FreeRDP 写日志带 4KB 缓冲，握手阶段内容常滞留内存，**不能用日志实时判断「会话是否建立」**。客户端因此改为「窗口出现即算就绪」，并在退出时用「日志出现过会话标记」或「退出码 131 且运行 ≥3 秒」两条独立证据判定「曾经连上过」。
 
 **测试连接**：通过 `nc -z -w 3 HOST PORT` 检测端口可达性（3 秒超时），在后台线程执行
 
@@ -456,9 +475,9 @@ exec sdl-freerdp \
 
 | 文件 | 说明 |
 |------|------|
-| app.log | 应用日志 |
-| freerdp.log | FreeRDP 运行日志 |
-| runner.sh | 自动生成的启动脚本 |
+| `app.log` | 应用日志（运行期超 2MB 自动轮转到 `app.log.1`） |
+| `freerdp_<serverId>.log` | 该服务器的 FreeRDP 运行日志 |
+| `runner_<serverId>.sh` | 自动生成的启动脚本（0600） |
 
 **日志格式**：
 
@@ -615,9 +634,9 @@ swiftc Sources/*.swift -framework Cocoa -O -o build/Ubuntu-RDP
 
 | 项目 | 要求 |
 |------|------|
-| macOS | 13.0+ |
+| macOS | 14.0+（`LSMinimumSystemVersion`；编译用 `-target <arch>-apple-macos14.0`） |
 | 架构 | Apple Silicon (arm64) |
-| FreeRDP | `brew install freerdp`（sdl-freerdp 3.x） |
+| FreeRDP | DMG 内置 3.30.0（已打 3 个补丁），或本机 `brew install freerdp` |
 | Xcode | Command Line Tools（swiftc） |
 
 ---

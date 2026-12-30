@@ -20,3 +20,6 @@ xcuserdata/
 
 # 含真实 Tailscale 地址，仅本地保留
 tools/samples/mtxlinuxserver-*.rdp
+
+# 历史交接/归档文档（含内网与 Tailscale 地址，不进公开仓库）
+docs/archive/

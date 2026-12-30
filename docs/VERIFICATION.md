@@ -1,8 +1,9 @@
 # Ubuntu RDP 客户端验证手册（第一~三批改造后）
 
-> 适用构建：`/Applications/Ubuntu RDP.app`（bundle id `com.mtx.ubuntu-rdp`，版本 1.0.2，2026-12-28 **22:22** 构建，MD5 `ccb6ce0482370ab521da4ff5f9c31fc5`；内置 FreeRDP MD5 `b6555a000f186cde7eed27c15a221d4c`）  
+> 适用构建：`/Applications/Ubuntu RDP.app`（bundle id `com.mtx.ubuntu-rdp`，版本 **1.1.0 (110)**，2026-12-30 **01:16** 构建，App MD5 `b2b3e893bd2d41bb4ece6d3b6b82c263`；内置 FreeRDP MD5 `fad8ab2eff01ff450884a9b7de6fbd8b`，已打 3 个补丁）  
 > 文档用途：交给可操作 macOS GUI 的 AI 执行回归验证  
-> 编写日期：2026-12-28（含第三轮修复同步：去掉自动重连）
+> 编写日期：2026-12-28；2026-12-30 更新构建信息  
+> 相关文档：服务端环境与未闭环问题见 [SERVER.md](SERVER.md)；协作约定见 [AGENTS.md](../AGENTS.md)
 
 ## 一、约定
 
@@ -23,7 +24,7 @@
 | 运行脚本 | `~/Library/Logs/ubuntu-rdp/runner_<serverId>.sh` |
 | 配置域 | `defaults read com.mtx.ubuntu-rdp` |
 | 服务端 | 局域网 `10.0.10.68:3389`（名：Ubuntu 服务器主机（局域网））、外网 `mtxlinuxserver:3389` |
-| 服务端登录 | 用户 `mtx`，密码向用户索取；SSH 已配置免密，sudo 可用 |
+| 服务端登录 | 用户 `mtx`，密码向用户索取；SSH 已配置免密。**没有免密 sudo**（`sudo -n` 需交互密码），涉及 `sudo` 的用例必须先获用户授权 |
 
 准备步骤：
 
